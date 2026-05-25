@@ -63,8 +63,8 @@ Full setup steps are in [Install Guide](docs/INSTALL.md).
 ## Screenshots
 
 <p align="center">
-  <img src="docs/assets/screenshots/android-1.jpg" alt="Android host screen" width="280">
-  <img src="docs/assets/screenshots/android-2.jpg" alt="Android controller screen" width="280">
+  <img src="docs/assets/screenshots/android-1.jpg" alt="Android host screen" width="280" height="500">
+  <img src="docs/assets/screenshots/android-2.jpg" alt="Android controller screen" width="280" height="500">
 </p>
 
 <p align="center">
