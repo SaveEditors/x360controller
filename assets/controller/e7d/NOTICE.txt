@@ -1,0 +1,7 @@
+Source: https://github.com/e7d/gamepad-viewer
+Asset family: templates/xbox-one/
+License: MIT
+Copyright: Copyright (c) 2017-2020 Michaël "e7d" Ferrand
+
+These SVG assets are used as the controller art source for the live renderer.
+The MIT license text is included in assets/controller/e7d/LICENSE.
