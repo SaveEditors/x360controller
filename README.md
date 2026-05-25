@@ -28,7 +28,7 @@ files:
 
 Edit `controlleremu.ini` before copying it to the console. The included defaults
 use documentation addresses, Android `192.0.2.2` and Windows `192.0.2.1`;
-replace them with your actual phone or PC IP address.
+replace them with your actual phone or PC LAN IP address.
 
 ## Requirements
 
