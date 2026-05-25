@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from controller_runtime import ControllerRuntime
+from local_control import clear_registry, write_registry
 
 
 class GuiApiServer:
@@ -36,10 +37,13 @@ class GuiApiServer:
         self.httpd.daemon_threads = True
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="x360-gui-api", daemon=True)
         self.thread.start()
-        return self.url
+        url = self.url
+        write_registry(url)
+        return url
 
     def stop(self) -> None:
         if self.httpd is not None:
+            clear_registry(self.url)
             self.httpd.shutdown()
             self.httpd.server_close()
             self.httpd = None
@@ -102,6 +106,23 @@ class GuiApiServer:
                         self._json(200, runtime.snapshot())
                     elif method == "GET" and path == "/api/state":
                         self._json(200, runtime.lean_state())
+                    elif method == "POST" and path == "/api/input":
+                        payload = self._read_json()
+                        if not isinstance(payload, dict):
+                            raise ValueError("input payload must be an object")
+                        actions = payload.get("actions", payload.get("buttons", []))
+                        if isinstance(actions, str):
+                            actions = [actions]
+                        self._json(
+                            200,
+                            runtime.inject_manual_input(
+                                actions,
+                                ms=int(payload.get("ms", 120)),
+                                force=bool(payload.get("force", False)),
+                            ),
+                        )
+                    elif method == "POST" and path == "/api/input/clear":
+                        self._json(200, runtime.clear_manual_input())
                     elif method == "POST" and path == "/api/start":
                         self._json(200, runtime.start())
                     elif method == "POST" and path == "/api/stop":

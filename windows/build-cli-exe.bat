@@ -13,6 +13,9 @@ pyinstaller --noconfirm --clean ^
   --console ^
   --name "%NAME%" ^
   --icon "%WINDOWS_DIR%icon.ico" ^
+  --hidden-import controller_runtime ^
+  --hidden-import gui_api ^
+  --hidden-import local_control ^
   --distpath "%DIST_DIR%" ^
   --workpath "%WORK_DIR%" ^
   --specpath "%SPEC_DIR%" ^

@@ -30,6 +30,7 @@ from wireless_controller_server import (
     RuntimeLogState,
     WirelessInputServer,
     XInputPoller,
+    copy_controller_state,
     default_settings,
     format_vk_label,
     load_settings,
@@ -129,8 +130,10 @@ def action_id(value: object) -> str:
     if not text:
         raise ValueError("empty action")
     upper = text.upper().replace("-", "_").replace(" ", "_")
-    if upper in ACTION_NAMES:
-        return upper
+    try:
+        return normalize_action_name(upper)
+    except ValueError:
+        pass
     if text.upper() in LABEL_TO_ACTION:
         return LABEL_TO_ACTION[text.upper()]
     raise ValueError(f"unknown action {value!r}")
@@ -240,6 +243,8 @@ class ControllerRuntime:
         self.error: str | None = None
         self.events: list[dict[str, Any]] = []
         self.tested: set[str] = set()
+        self.manual_until: dict[str, float] = {}
+        self.manual_last_actions: set[str] = set()
         self.settings_obj = self._load_controller_settings()
         self._load_runtime_fields()
 
@@ -278,6 +283,56 @@ class ControllerRuntime:
         with self.lock:
             self.events.append(item)
             self.events = self.events[-300:]
+
+    def _active_manual_actions(self) -> set[str]:
+        now = time.monotonic()
+        with self.lock:
+            expired = [action for action, until in self.manual_until.items() if until <= now]
+            for action in expired:
+                self.manual_until.pop(action, None)
+            actions = set(self.manual_until)
+            self.manual_last_actions = set(actions)
+            return actions
+
+    def inject_manual_input(self, actions: list[Any], *, ms: int = 120, force: bool = False) -> dict[str, Any]:
+        normalized = [action_id(action) for action in actions]
+        if not normalized:
+            raise ValueError("manual input requires at least one button")
+        duration_ms = max(1, min(60000, int(ms)))
+        if not self.is_running and not force:
+            raise ValueError("Controller server is not running. Start GUI/backend first or pass --force.")
+        with self.lock:
+            until = time.monotonic() + (duration_ms / 1000.0)
+            for action in normalized:
+                self.manual_until[action] = until
+            self.manual_last_actions = set(self.manual_until)
+            preview_state = copy_controller_state(self.last_state)
+            preview_state.apply_actions(set(normalized))
+            self.last_state = preview_state
+            self.last_packet = preview_state.to_wireless_packet(self.config.slot)
+            self.last_actions = set(self.last_actions).union(normalized)
+            for action in normalized:
+                self.tested.add(action)
+        labels = "+".join(normalized)
+        self._event("info", f"Manual input {labels} for {duration_ms} ms.")
+        if self.logger:
+            self.logger.log(f"[cli] manual input {labels} for {duration_ms} ms")
+        return {
+            "ok": True,
+            "manual": {
+                "actions": normalized,
+                "ms": duration_ms,
+                "active": sorted(self.manual_last_actions),
+            },
+            "status": self.lean_state(),
+        }
+
+    def clear_manual_input(self) -> dict[str, Any]:
+        with self.lock:
+            self.manual_until.clear()
+            self.manual_last_actions.clear()
+        self._event("info", "Manual input cleared.")
+        return {"ok": True, "status": self.lean_state()}
 
     def start(self) -> dict[str, Any]:
         with self.lock:
@@ -371,6 +426,9 @@ class ControllerRuntime:
                     android_state=android_state,
                     android_live=android_live,
                 )
+                manual_actions = self._active_manual_actions()
+                state.apply_actions(manual_actions)
+                actions.update(manual_actions)
                 packet = state.to_wireless_packet(self.config.slot)
                 server.broadcast(packet)
                 if self.logger:
@@ -546,12 +604,44 @@ class ControllerRuntime:
             state = state_payload(self.last_state)
         return {"tested": tested, "state": state}
 
+    def rol_payload(self, console_clients: int | None = None) -> dict[str, Any]:
+        selected = max(0, min(3, int(self.config.slot)))
+        if console_clients is None:
+            server = self.server
+            console_clients = server.console_client_count() if server else 0
+        active = self.is_running and int(console_clients or 0) > 0
+        return {
+            "selected": selected,
+            "selected_number": selected + 1,
+            "active": active,
+            "slots": [
+                {
+                    "slot": slot,
+                    "number": slot + 1,
+                    "selected": slot == selected,
+                    "active": active and slot == selected,
+                }
+                for slot in range(4)
+            ],
+        }
+
     def lean_state(self) -> dict[str, Any]:
         with self.lock:
             state = state_payload(self.last_state)
+            server = self.server
+            console_clients = server.console_client_count() if server else 0
+            android_clients = server.android_client_count() if server else 0
+            clients = server.client_count() if server else 0
             return {
                 "running": self.is_running,
                 "error": self.error,
+                "slot": self.config.slot,
+                "selected_slot": self.config.slot,
+                "selected_slot_number": self.config.slot + 1,
+                "rol": self.rol_payload(console_clients),
+                "clients": clients,
+                "console_clients": console_clients,
+                "android_clients": android_clients,
                 "state": state,
                 "packet": self.last_packet,
                 "packet_bytes": packet_bytes(self.last_packet),
@@ -559,6 +649,7 @@ class ControllerRuntime:
                 "controller_index": self.last_controller_index,
                 "actions": sorted(self.last_actions),
                 "chords_active": list(self.last_chords),
+                "manual_active": sorted(self.manual_last_actions),
                 "test": {"tested": sorted(self.tested), "state": state},
             }
 
@@ -567,22 +658,35 @@ class ControllerRuntime:
             server = self.server
             uptime = 0 if self.started_at is None else max(0, int(time.monotonic() - self.started_at))
             android_state, android_live = (None, False)
+            clients = 0
+            console_clients = 0
+            android_clients = 0
+            console_peer = None
+            client_peer = None
             if server is not None:
                 android_state, android_live = server.android_state_snapshot()
+                clients = server.client_count()
+                console_clients = server.console_client_count()
+                android_clients = server.android_client_count()
+                console_peer = server.latest_console_client_address()
+                client_peer = server.latest_client_address()
             return {
                 "running": self.is_running,
                 "error": self.error,
                 "host": self.config.host,
                 "port": self.config.port,
                 "slot": self.config.slot,
+                "selected_slot": self.config.slot,
+                "selected_slot_number": self.config.slot + 1,
+                "rol": self.rol_payload(console_clients),
                 "rate": self.config.rate,
                 "pc_ip": local_ipv4_address(),
                 "uptime": uptime,
-                "clients": server.client_count() if server else 0,
-                "console_clients": server.console_client_count() if server else 0,
-                "android_clients": server.android_client_count() if server else 0,
-                "console_peer": list(server.latest_console_client_address()) if server and server.latest_console_client_address() else None,
-                "client_peer": list(server.latest_client_address()) if server and server.latest_client_address() else None,
+                "clients": clients,
+                "console_clients": console_clients,
+                "android_clients": android_clients,
+                "console_peer": list(console_peer) if console_peer else None,
+                "client_peer": list(client_peer) if client_peer else None,
                 "android_live": android_live,
                 "state": state_payload(self.last_state),
                 "android_state": state_payload(android_state) if android_state else None,
@@ -592,6 +696,7 @@ class ControllerRuntime:
                 "controller_index": self.last_controller_index,
                 "actions": sorted(self.last_actions),
                 "chords_active": list(self.last_chords),
+                "manual_active": sorted(self.manual_last_actions),
                 "settings": self.settings_payload(),
                 "hotkeys": self.hotkeys_payload(),
                 "chords": self.chords_payload(),

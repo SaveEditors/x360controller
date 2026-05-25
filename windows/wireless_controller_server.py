@@ -22,6 +22,12 @@ import struct
 import sys
 import threading
 import time
+import urllib.error
+
+from local_control import discover_api, request_json
+
+if __name__ == "__main__":
+    sys.modules.setdefault("wireless_controller_server", sys.modules[__name__])
 
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -32,6 +38,7 @@ PRESETS_FILE_NAME = "controlleremu_presets.json"
 NEUTRAL_DISCONNECT = "80807f7f0800000000"
 ANDROID_REMOTE_TIMEOUT_SECONDS = 2.0
 ANDROID_HELLO = "HELLO:android"
+CONSOLE_ROLE_GRACE_SECONDS = 0.35
 
 
 XINPUT_GAMEPAD_DPAD_UP = 0x0001
@@ -133,6 +140,47 @@ ACTION_LABELS = {
     "R_DOWN": "Right Stick Down",
     "R_LEFT": "Right Stick Left",
     "R_RIGHT": "Right Stick Right",
+}
+
+ACTION_ALIASES = {
+    "UP": "DPAD_UP",
+    "DOWN": "DPAD_DOWN",
+    "LEFT": "DPAD_LEFT",
+    "RIGHT": "DPAD_RIGHT",
+    "DPADUP": "DPAD_UP",
+    "DPADDOWN": "DPAD_DOWN",
+    "DPADLEFT": "DPAD_LEFT",
+    "DPADRIGHT": "DPAD_RIGHT",
+    "D_UP": "DPAD_UP",
+    "D_DOWN": "DPAD_DOWN",
+    "D_LEFT": "DPAD_LEFT",
+    "D_RIGHT": "DPAD_RIGHT",
+    "L3": "LS",
+    "R3": "RS",
+    "SELECT": "BACK",
+    "MENU": "START",
+    "LEFT_BUMPER": "LB",
+    "RIGHT_BUMPER": "RB",
+    "LEFT_TRIGGER": "LT",
+    "RIGHT_TRIGGER": "RT",
+    "LEFT_STICK": "LS",
+    "RIGHT_STICK": "RS",
+    "LEFT_STICK_UP": "L_UP",
+    "LEFT_STICK_DOWN": "L_DOWN",
+    "LEFT_STICK_LEFT": "L_LEFT",
+    "LEFT_STICK_RIGHT": "L_RIGHT",
+    "RIGHT_STICK_UP": "R_UP",
+    "RIGHT_STICK_DOWN": "R_DOWN",
+    "RIGHT_STICK_LEFT": "R_LEFT",
+    "RIGHT_STICK_RIGHT": "R_RIGHT",
+    "LS_UP": "L_UP",
+    "LS_DOWN": "L_DOWN",
+    "LS_LEFT": "L_LEFT",
+    "LS_RIGHT": "L_RIGHT",
+    "RS_UP": "R_UP",
+    "RS_DOWN": "R_DOWN",
+    "RS_LEFT": "R_LEFT",
+    "RS_RIGHT": "R_RIGHT",
 }
 
 
@@ -276,7 +324,8 @@ class PresetStore:
 
 
 def normalize_action_name(action: str) -> str:
-    normalized = str(action).strip().upper()
+    normalized = str(action).strip().upper().replace("-", "_").replace(" ", "_")
+    normalized = ACTION_ALIASES.get(normalized, normalized)
     if normalized not in ACTION_NAMES:
         raise ValueError(f"Unknown action {action!r}")
     return normalized
@@ -676,6 +725,9 @@ class RuntimeLogState:
             press_events = self.press_tracker.observe(state)
 
         logger_enabled = logger is not None and logger.enabled
+        if logger_enabled:
+            for event in server.drain_connection_events():
+                logger.log(event)
 
         if self.last_slot is None:
             self.last_slot = slot
@@ -1235,6 +1287,8 @@ class WirelessInputServer:
         self.clients: dict[socket.socket, tuple[str, int]] = {}
         self.client_roles: dict[socket.socket, str] = {}
         self.client_buffers: dict[socket.socket, bytes] = {}
+        self.client_connected_at: dict[socket.socket, float] = {}
+        self.connection_events: list[str] = []
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.started_event = threading.Event()
@@ -1252,29 +1306,40 @@ class WirelessInputServer:
             raise self.start_error
 
     def client_count(self) -> int:
+        self._promote_pending_clients()
         with self.lock:
             return len(self.clients)
 
     def android_client_count(self) -> int:
+        self._promote_pending_clients()
         with self.lock:
             return sum(1 for role in self.client_roles.values() if role == "android")
 
     def console_client_count(self) -> int:
+        self._promote_pending_clients()
         with self.lock:
-            return sum(1 for client in self.clients if self.client_roles.get(client) != "android")
+            return sum(1 for client in self.clients if self.client_roles.get(client) not in {"android", "pending"})
 
     def latest_client_address(self) -> tuple[str, int] | None:
+        self._promote_pending_clients()
         with self.lock:
             if not self.clients:
                 return None
             return list(self.clients.values())[-1]
 
     def latest_console_client_address(self) -> tuple[str, int] | None:
+        self._promote_pending_clients()
         with self.lock:
             for client in reversed(list(self.clients)):
-                if self.client_roles.get(client) != "android":
+                if self.client_roles.get(client) not in {"android", "pending"}:
                     return self.clients[client]
         return None
+
+    def drain_connection_events(self) -> list[str]:
+        with self.lock:
+            events = self.connection_events[:]
+            self.connection_events.clear()
+        return events
 
     def android_remote_live(self) -> bool:
         with self.lock:
@@ -1308,6 +1373,7 @@ class WirelessInputServer:
             self.clients.clear()
             self.client_roles.clear()
             self.client_buffers.clear()
+            self.client_connected_at.clear()
         for client in clients:
             try:
                 client.close()
@@ -1320,6 +1386,7 @@ class WirelessInputServer:
         self._send_text_to_clients(message)
 
     def poll_clients(self) -> None:
+        self._promote_pending_clients()
         with self.lock:
             clients = list(self.clients)
         dead: list[socket.socket] = []
@@ -1360,11 +1427,58 @@ class WirelessInputServer:
                 self.clients.pop(client, None)
                 self.client_roles.pop(client, None)
                 self.client_buffers.pop(client, None)
+                self.client_connected_at.pop(client, None)
         for client in dead:
             try:
                 client.close()
             except OSError:
                 pass
+
+    def _close_clients(self, clients: list[socket.socket], reason: str) -> None:
+        if not clients:
+            return
+        with self.lock:
+            for client in clients:
+                address = self.clients.pop(client, None)
+                self.client_roles.pop(client, None)
+                self.client_buffers.pop(client, None)
+                self.client_connected_at.pop(client, None)
+                if address is not None:
+                    event = f"[ws] {reason} {address[0]}:{address[1]}"
+                    self.connection_events.append(event)
+                    print(event)
+        for client in clients:
+            try:
+                client.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                client.close()
+            except OSError:
+                pass
+
+    def _enforce_single_console_client(self, keeper: socket.socket) -> None:
+        with self.lock:
+            stale = [
+                client
+                for client in self.clients
+                if client is not keeper and self.client_roles.get(client) != "android"
+            ]
+        self._close_clients(stale, "closed duplicate console client")
+
+    def _promote_pending_clients(self) -> None:
+        now = time.monotonic()
+        keepers: list[socket.socket] = []
+        with self.lock:
+            for client, role in list(self.client_roles.items()):
+                if role != "pending":
+                    continue
+                connected_at = self.client_connected_at.get(client, now)
+                if now - connected_at >= CONSOLE_ROLE_GRACE_SECONDS:
+                    self.client_roles[client] = "plugin"
+                    keepers.append(client)
+        for client in keepers:
+            self._enforce_single_console_client(client)
 
     def _serve(self) -> None:
         try:
@@ -1386,8 +1500,9 @@ class WirelessInputServer:
                         client.setblocking(False)
                         with self.lock:
                             self.clients[client] = address
-                            self.client_roles[client] = "unknown"
+                            self.client_roles[client] = "pending"
                             self.client_buffers[client] = b""
+                            self.client_connected_at[client] = time.monotonic()
                         print(f"[ws] client connected from {address[0]}:{address[1]}")
                     except OSError as exc:
                         print(f"[ws] rejected client {address[0]}:{address[1]}: {exc}")
@@ -1479,6 +1594,8 @@ class WirelessInputServer:
     def _set_client_role(self, client: socket.socket, role: str) -> None:
         with self.lock:
             self.client_roles[client] = role
+        if role != "android":
+            self._enforce_single_console_client(client)
 
     @staticmethod
     def _split_ws_text_messages(data: bytes) -> tuple[list[str], bytes]:
@@ -1618,7 +1735,79 @@ def run_demo_sequence(server: WirelessInputServer, slot: int, rate: float) -> No
     print("[demo] done")
 
 
+CONTROL_COMMANDS = {"status", "tap", "hold", "combo", "sequence"}
+
+
+def parse_button_combo(value: str) -> list[str]:
+    actions: list[str] = []
+    for raw in str(value).split("+"):
+        text = raw.strip()
+        if not text:
+            continue
+        action = normalize_action_name(text)
+        if action not in actions:
+            actions.append(action)
+    if not actions:
+        raise ValueError("button list is empty")
+    return actions
+
+
+def parse_wait_ms(token: str) -> int | None:
+    text = str(token).strip().lower()
+    if text.startswith("wait:"):
+        raw = text.split(":", 1)[1]
+    elif text.startswith("wait="):
+        raw = text.split("=", 1)[1]
+    else:
+        return None
+    return max(0, min(60000, int(raw)))
+
+
+def add_control_common(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--management-url", help="local GUI/backend API URL, default: auto-discover")
+    parser.add_argument("--json", action="store_true", help="print JSON")
+
+
+def parse_control_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Control a running local x360 GUI/backend.")
+    add_control_common(parser)
+    subparsers = parser.add_subparsers(dest="control_command", required=True)
+
+    status = subparsers.add_parser("status", help="print local backend and console status")
+    add_control_common(status)
+
+    tap = subparsers.add_parser("tap", help="tap one button")
+    add_control_common(tap)
+    tap.add_argument("button")
+    tap.add_argument("--ms", type=int, default=120, help="tap duration in milliseconds, default: 120")
+    tap.add_argument("--force", action="store_true", help="send even when console status is not ready")
+
+    hold = subparsers.add_parser("hold", help="hold one button for N milliseconds")
+    add_control_common(hold)
+    hold.add_argument("button")
+    hold.add_argument("--ms", type=int, required=True, help="hold duration in milliseconds")
+    hold.add_argument("--force", action="store_true", help="send even when console status is not ready")
+
+    combo = subparsers.add_parser("combo", help="press BUTTON+BUTTON together")
+    add_control_common(combo)
+    combo.add_argument("buttons")
+    combo.add_argument("--ms", type=int, default=120, help="combo duration in milliseconds, default: 120")
+    combo.add_argument("--force", action="store_true", help="send even when console status is not ready")
+
+    sequence = subparsers.add_parser("sequence", help="run steps like: A wait:500 B wait:250 START")
+    add_control_common(sequence)
+    sequence.add_argument("steps", nargs=argparse.REMAINDER)
+    sequence.add_argument("--ms", type=int, default=120, help="duration for each button step, default: 120")
+    sequence.add_argument("--force", action="store_true", help="send even when console status is not ready")
+
+    return parser.parse_args(argv)
+
+
 def parse_args() -> argparse.Namespace:
+    argv = sys.argv[1:]
+    if argv and argv[0].lower() in CONTROL_COMMANDS:
+        return parse_control_args(argv)
+
     parser = argparse.ArgumentParser(description="Keyboard/XInput server for WirelessInput360.")
     parser.add_argument("--host", default="0.0.0.0", help="bind address, default: 0.0.0.0")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="listen port, default: 3000")
@@ -1632,54 +1821,189 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--demo-guide-a", action="store_true", help="press Guide then A once after console connects")
     parser.add_argument("--once-packet", action="store_true", help="print one neutral packet and exit")
     parser.add_argument("--run-seconds", type=float, default=0.0, help="stop automatically after N seconds")
+    parser.add_argument("--management-port", type=int, default=0, help="local management API port, default: random free port")
     return parser.parse_args()
+
+
+def status_summary(status: dict, *, api_url: str) -> str:
+    console_peer = status.get("console_peer")
+    active = status.get("actions") or []
+    manual = status.get("manual_active") or []
+    rol = status.get("rol") or {}
+    rol_text = f"slot {rol.get('selected_number', int(status.get('slot', 0)) + 1)}"
+    rol_text += " active" if rol.get("active") else " inactive"
+    lines = [
+        f"API: {api_url}",
+        f"Server: {'running' if status.get('running') else 'stopped'} {status.get('host')}:{status.get('port')} slot={status.get('slot')}",
+        f"ROL: {rol_text}",
+        f"Console: {status.get('console_clients', 0)} connected" + (f" peer={console_peer[0]}:{console_peer[1]}" if console_peer else ""),
+        f"Clients: total={status.get('clients', 0)} android={status.get('android_clients', 0)}",
+        f"Updates: {status.get('updates', 0)} packet={status.get('packet')}",
+    ]
+    if status.get("error"):
+        lines.append(f"Error: {status.get('error')}")
+    if active:
+        lines.append("Active: " + "+".join(active))
+    if manual:
+        lines.append("Manual: " + "+".join(manual))
+    return "\n".join(lines)
+
+
+def control_error(message: str, *, json_output: bool = False) -> int:
+    if json_output:
+        print(json.dumps({"ok": False, "error": message}, ensure_ascii=True))
+    else:
+        print(f"[control] {message}", file=sys.stderr)
+    return 1
+
+
+def fetch_status_for_control(args: argparse.Namespace) -> tuple[str, dict] | tuple[None, None]:
+    try:
+        return discover_api(getattr(args, "management_url", None))
+    except Exception as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "running": False, "error": str(exc)}, ensure_ascii=True))
+        else:
+            print(f"[control] {exc}", file=sys.stderr)
+        return None, None
+
+
+def ensure_control_ready(api_url: str, status: dict, args: argparse.Namespace) -> tuple[bool, dict]:
+    force = bool(getattr(args, "force", False))
+    if not status.get("running"):
+        if not force:
+            print("[control] controller server is stopped; start GUI/backend or use --force", file=sys.stderr)
+            return False, status
+        try:
+            status = request_json(api_url, "/api/start", method="POST", payload={})
+            time.sleep(0.1)
+            status = request_json(api_url, "/api/status")
+        except Exception as exc:
+            print(f"[control] could not start controller server: {exc}", file=sys.stderr)
+            return False, status
+    if status.get("error") and not force:
+        print(f"[control] backend error: {status.get('error')}; use --force to send anyway", file=sys.stderr)
+        return False, status
+    if int(status.get("console_clients", 0) or 0) <= 0 and not force:
+        print("[control] no Xbox console client connected; use --force to send anyway", file=sys.stderr)
+        return False, status
+    return True, status
+
+
+def post_manual_input(api_url: str, actions: list[str], ms: int, *, force: bool) -> dict:
+    return request_json(
+        api_url,
+        "/api/input",
+        method="POST",
+        payload={"actions": actions, "ms": max(1, min(60000, int(ms))), "force": force},
+    )
+
+
+def print_control_result(args: argparse.Namespace, payload: dict, message: str) -> None:
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=True))
+    else:
+        print(message)
+
+
+def run_control_command(args: argparse.Namespace) -> int:
+    found = fetch_status_for_control(args)
+    api_url, status = found
+    if api_url is None or status is None:
+        return 1
+
+    command = args.control_command
+    if command == "status":
+        if args.json:
+            payload = {"ok": True, "api_url": api_url, **status}
+            print(json.dumps(payload, ensure_ascii=True))
+        else:
+            print(status_summary(status, api_url=api_url))
+        return 0
+
+    ready, status = ensure_control_ready(api_url, status, args)
+    if not ready:
+        return 1
+
+    try:
+        if command == "tap":
+            actions = parse_button_combo(args.button)
+            payload = post_manual_input(api_url, actions, args.ms, force=args.force)
+            time.sleep(max(0.0, int(args.ms)) / 1000.0 + 0.05)
+            print_control_result(args, payload, f"[control] tapped {'+'.join(actions)} for {int(args.ms)} ms")
+            return 0
+        if command == "hold":
+            actions = parse_button_combo(args.button)
+            payload = post_manual_input(api_url, actions, args.ms, force=args.force)
+            time.sleep(max(0.0, int(args.ms)) / 1000.0 + 0.05)
+            print_control_result(args, payload, f"[control] held {'+'.join(actions)} for {int(args.ms)} ms")
+            return 0
+        if command == "combo":
+            actions = parse_button_combo(args.buttons)
+            payload = post_manual_input(api_url, actions, args.ms, force=args.force)
+            time.sleep(max(0.0, int(args.ms)) / 1000.0 + 0.05)
+            print_control_result(args, payload, f"[control] combo {'+'.join(actions)} for {int(args.ms)} ms")
+            return 0
+        if command == "sequence":
+            if not args.steps:
+                return control_error("sequence requires at least one step", json_output=args.json)
+            events: list[dict[str, object]] = []
+            for token in args.steps:
+                wait_ms = parse_wait_ms(token)
+                if wait_ms is not None:
+                    time.sleep(wait_ms / 1000.0)
+                    events.append({"wait_ms": wait_ms})
+                    continue
+                actions = parse_button_combo(token)
+                post_manual_input(api_url, actions, args.ms, force=args.force)
+                time.sleep(max(0.0, int(args.ms)) / 1000.0 + 0.03)
+                events.append({"actions": actions, "ms": int(args.ms)})
+            payload = {"ok": True, "events": events, "status": request_json(api_url, "/api/state")}
+            print_control_result(args, payload, f"[control] sequence ran {len(events)} steps")
+            return 0
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        return control_error(f"API error HTTP {exc.code}: {body}", json_output=args.json)
+    except Exception as exc:
+        return control_error(str(exc), json_output=args.json)
+
+    return control_error(f"unknown command {command}", json_output=args.json)
 
 
 def main() -> int:
     args = parse_args()
-    interval = 1.0 / max(1.0, args.rate)
+    if hasattr(args, "control_command"):
+        return run_control_command(args)
 
     if args.once_packet:
         print(ControllerState().to_wireless_packet(args.slot))
         return 0
 
-    try:
-        settings = load_settings(args.settings)
-    except Exception as exc:
-        print(f"[settings] failed to load {resolve_settings_path(args.settings)}: {exc}; using defaults", file=sys.stderr)
-        settings = default_settings()
+    from controller_runtime import ControllerRuntime, config_from_args
+    from gui_api import GuiApiServer
 
-    logger = EventLogger(args.log_file)
-    runtime_log = RuntimeLogState()
-
-    keyboard = None
-    if not args.no_keyboard:
-        keyboard = KeyboardPoller(settings.keyboard_bindings)
-
-    xinput = None
-    if not args.no_xinput:
-        xinput = XInputPoller()
-
-    server = WirelessInputServer(args.host, args.port)
-    try:
-        server.start()
-    except (OSError, TimeoutError) as exc:
-        print(f"[ws] failed to listen on {args.host}:{args.port}: {exc}", file=sys.stderr)
-        logger.close()
+    runtime = ControllerRuntime(config_from_args(args))
+    api = GuiApiServer(runtime, Path(__file__).resolve().parent / "gui", port=args.management_port)
+    api_url = api.start().rstrip("/")
+    status = runtime.start()
+    if status.get("error"):
+        print(f"[ws] failed to listen on {args.host}:{args.port}: {status.get('error')}", file=sys.stderr)
+        api.stop()
+        runtime.close()
         return 1
 
+    interval = 1.0 / max(1.0, args.rate)
     print(f"[ws] listening on {args.host}:{args.port}")
+    print(f"[api] local management API {api_url}")
     print("[ini] controlleremu.ini should use this PC IPv4 and same port")
-    logger.log(f"[server] listening on {args.host}:{args.port} slot={args.slot} rate={args.rate:g}Hz")
     if args.show_keys:
-        print_settings(settings)
-    if xinput is not None and xinput.dll is None:
+        print_settings(runtime.settings_obj)
+    if runtime.xinput is not None and runtime.xinput.dll is None:
         print("[xinput] no XInput DLL found; keyboard still works")
-        logger.log("[xinput] no XInput DLL found")
 
     demo_thread = None
-    if args.demo_guide_a:
-        demo_thread = threading.Thread(target=run_demo_sequence, args=(server, args.slot, interval), daemon=True)
+    if args.demo_guide_a and runtime.server is not None:
+        demo_thread = threading.Thread(target=run_demo_sequence, args=(runtime.server, args.slot, interval), daemon=True)
         demo_thread.start()
 
     stop_at = time.monotonic() + args.run_seconds if args.run_seconds > 0 else None
@@ -1687,46 +2011,16 @@ def main() -> int:
         while True:
             if stop_at is not None and time.monotonic() >= stop_at:
                 break
-            if keyboard is not None and keyboard.should_quit():
+            if runtime.keyboard is not None and runtime.keyboard.should_quit():
                 break
-
-            server.poll_clients()
-            android_state, android_live = server.android_state_snapshot()
-            state, controller_index, actions, chord_events = merged_state(
-                xinput,
-                keyboard,
-                settings.controller_chords,
-                android_state=android_state,
-                android_live=android_live,
-            )
-            packet = state.to_wireless_packet(args.slot)
-            server.broadcast(packet)
-            runtime_log.observe(
-                logger,
-                server,
-                controller_index,
-                args.slot,
-                chord_events,
-                state=state,
-            )
-            server.poll_clients()
-
-            time.sleep(interval)
+            time.sleep(0.05)
     except KeyboardInterrupt:
         pass
     finally:
-        logger.log("[server] stopping")
-        for _ in range(3):
-            try:
-                server.broadcast(f"1{args.slot}{NEUTRAL_DISCONNECT}")
-            except OSError:
-                pass
-            time.sleep(0.03)
-        server.close()
         if demo_thread and demo_thread.is_alive():
             demo_thread.join(timeout=0.2)
-        logger.log("[server] stopped")
-        logger.close()
+        runtime.close()
+        api.stop()
     print("[exit] disconnected virtual controller")
     return 0
 

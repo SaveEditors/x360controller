@@ -106,6 +106,7 @@ def api_smoke(args: argparse.Namespace) -> int:
                 ("logs", lambda: fetch_json(url + "/api/logs")),
                 ("test", lambda: fetch_json(url + "/api/test")),
                 ("start", lambda: fetch_json(url + "/api/start", "POST", b"{}")),
+                ("input", lambda: fetch_json(url + "/api/input", "POST", json.dumps({"actions": ["A"], "ms": 50}).encode("utf-8"))),
             ]
             for name, call in checks:
                 payload = call()

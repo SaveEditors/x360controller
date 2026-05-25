@@ -92,9 +92,10 @@ places.
 
 ## Windows CLI
 
-Run `360cli.exe` when you want the Windows host without the GUI.
-It uses the same default port, keyboard bindings, and PC controller support as
-the Windows app.
+Run `360cli.exe` when you want the Windows host without the GUI, or when you
+want a local command-line control surface for a running GUI or CLI host. It uses
+the same default port, keyboard bindings, and PC controller support as the
+Windows app.
 
 Common commands:
 
@@ -102,9 +103,15 @@ Common commands:
 360cli.exe --help
 360cli.exe --show-keys
 360cli.exe --port 3000
+360cli.exe status --json
+360cli.exe tap A --ms 120
+360cli.exe hold GUIDE --ms 700
+360cli.exe combo LB+RB+START --ms 150
+360cli.exe sequence --ms 120 A wait:500 B wait:250 START
 ```
 
-Full CLI usage is in [Windows CLI Guide](docs/CLI.md).
+Command mode supports `status`, `tap`, `hold`, `combo`, and `sequence` for
+status-aware local automation. Full CLI usage is in [Windows CLI Guide](docs/CLI.md).
 
 ## Known Issue In v1.0
 
